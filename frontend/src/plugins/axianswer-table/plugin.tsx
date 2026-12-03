@@ -4,7 +4,7 @@ import TablePage from "./table-page";
 const plugin: PluginDefinition = {
   id: "axianswer-table",
   name: "AxiAnswer Tables",
-  pages: [{ id: "tables", title: "Tables", component: TablePage, roles: ["Admin"] }],
+  pages: [{ id: "tables", title: "Tables", component: TablePage, roles: ["Admin", "Customer"] }],
 };
 
 export default plugin;

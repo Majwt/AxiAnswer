@@ -15,6 +15,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { DataGrid } from "./data-grid";
 import { FILTER_OPERATORS, describeFilter, sameFilter } from "./filters";
+import type { PluginPageProps } from "@/features/plugins/plugin-types";
 import { RowEditor } from "./row-editor";
 
 const PAGE_SIZES = [25, 50, 100, 250, 500];
@@ -28,7 +29,8 @@ type QueryState = { key: string; tableKey: string; result?: GuiTableQueryResult;
 
 const tableKeyOf = (table: GuiTableInfo) => `${table.schema}.${table.table}`;
 
-export default function AxiAnswerTablePage() {
+export default function AxiAnswerTablePage({ role }: PluginPageProps) {
+  const canEdit = role === "Admin";
   const [tablesState, setTablesState] = useState<TablesState>({ status: "loading" });
   const [selected, setSelected] = useState<GuiTableInfo | null>(null);
   const [filters, setFilters] = useState<GuiTableFilter[]>([]);
@@ -137,7 +139,7 @@ export default function AxiAnswerTablePage() {
         </Button>
 
         {columns.length > 0 && <FilterForm columns={columns} onAdd={addFilter} />}
-        {selected?.kind === "server_config" && <Button onClick={() => setEditor({ original: null })}><Plus data-icon="inline-start" />Add server</Button>}
+        {canEdit && selected?.kind === "server_config" && <Button onClick={() => setEditor({ original: null })}><Plus data-icon="inline-start" />Add server</Button>}
       </div>
 
       {filters.length > 0 && (
@@ -182,7 +184,7 @@ export default function AxiAnswerTablePage() {
               setFilters([{ column: destination.server_column, operator: "eq", value: String(server) }]);
             }}
             canNavigateServer={(kind) => !!selected.server_column && tablesState.tables.some((table) => table.kind === kind && table.server_column)}
-            onEditRow={selected.kind === "server_config" ? (row) => setEditor({ original: Object.fromEntries(columns.map((column, index) => [column, row[index] == null ? null : String(row[index])])) }) : undefined}
+            onEditRow={canEdit && selected.kind === "server_config" ? (row) => setEditor({ original: Object.fromEntries(columns.map((column, index) => [column, row[index] == null ? null : String(row[index])])) }) : undefined}
           />
           <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t px-4 py-2">
             <p role="status" className="text-sm text-muted-foreground">{loading ? "Updating..." : `${current.result.total_count.toLocaleString()} matching rows`}</p>

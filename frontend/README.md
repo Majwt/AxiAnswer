@@ -151,13 +151,25 @@ destinations for the cell context menu. Do not register authentication tables
 or datasets containing secrets. The standard API-key/password/token/secret
 columns are excluded, but this is not a comprehensive data-classification policy.
 
-Add the API database user to `db_AxiAnswer_GUI` (or `AxiGuiExecutor`); both roles
-receive execute permission on the four `sp_AxiGui*` procedures. The web plugin
-uses those procedures, not the desktop GUI's older query/write contracts.
-Do not grant the API user access to the
-catalogue or source tables. The procedures run as the database owner, so only a
-trusted DBA may change the catalogue. Use a dedicated database with a trusted
-owner and leave cross-database ownership chaining and TRUSTWORTHY disabled.
+Add the API database user to `AxiGuiExecutor` and nothing else (no
+`db_datareader`, no direct table grants). The role only has EXECUTE on the four
+`sp_AxiGui*` procedures and an explicit DENY on SELECT/INSERT/UPDATE/DELETE/ALTER.
+The procedures run as `AxiGuiProc`, a loginless user that the script grants
+SELECT on the registered tables (never the ApiKey/Password/Token/Secret columns)
+and INSERT/UPDATE/DELETE on `server_config` tables only. Re-run the grant block
+in `axianswer_table_procedures.sql` after changing `dbo.AxiGuiTable`. The old
+`db_AxiAnswer_GUI` role is no longer created; drop it if it exists. Only a
+trusted DBA may change the catalogue. Leave cross-database ownership chaining
+and TRUSTWORTHY disabled.
+
+Admins can query every registered table and edit `server_config` tables.
+Customers (token role `Customer` with a `customer_id`) are read-only and only
+see rows belonging to their own `customer_id`: `server_config` tables with a
+`CustomerID` column are filtered on it, and tables with a server-name column
+(such as `dbo.ErrorLog`) are filtered to servers in `Svr.ServerList` with that
+`CustomerID`. Any other table is hidden from customers. The customer id is
+taken from the token and enforced inside the stored procedures, never from the
+request.
 Set `ConnectionStrings__GuiTables` when the GUI source database differs from the
 main API database (otherwise `Default` is used). Add `axianswer-table` to the
 enabled plugin IDs after deploying the frontend.

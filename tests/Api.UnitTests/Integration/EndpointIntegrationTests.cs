@@ -15,14 +15,24 @@ public sealed class EndpointIntegrationTests : IClassFixture<ApiWebApplicationFa
     [InlineData("/api/gui/tables/dbo/servers/query", true)]
     [InlineData("/api/gui/tables/dbo/servers/write", true)]
     [InlineData("/api/gui/tables/dbo/servers/metadata", false)]
-    public async Task GuiEndpoints_RequireAdmin(string path, bool post)
+    public async Task GuiEndpoints_RequireAuthentication(string path, bool post)
     {
         using var client = CreateHttpsClient();
         var anonymous = post ? await client.PostAsJsonAsync(path, new { }) : await client.GetAsync(path);
         Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", "customer-7");
-        var customer = post ? await client.PostAsJsonAsync(path, new { }) : await client.GetAsync(path);
-        Assert.Equal(HttpStatusCode.Forbidden, customer.StatusCode);
+    }
+
+    [Theory]
+    [InlineData("customer-no-id", "/api/gui/tables", false)]
+    [InlineData("customer-no-id", "/api/gui/tables/dbo/servers/query", true)]
+    [InlineData("customer-no-id", "/api/gui/tables/dbo/servers/metadata", false)]
+    [InlineData("customer-7", "/api/gui/tables/dbo/servers/write", true)]
+    public async Task GuiEndpoints_ForbidCustomersWithoutScopeAndAllWrites(string token, string path, bool post)
+    {
+        using var client = CreateHttpsClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        var response = post ? await client.PostAsJsonAsync(path, new { }) : await client.GetAsync(path);
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
     }
 
     [Theory]

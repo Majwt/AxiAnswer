@@ -21,14 +21,15 @@ public class GuiTableRepository
         _cache = cache;
     }
 
-    public async Task<IReadOnlyList<GuiTableInfo>> GetTablesAsync()
+    public async Task<IReadOnlyList<GuiTableInfo>> GetTablesAsync(int? customerId = null)
     {
-        var tables = await _cache.GetOrCreateAsync("gui:tables", async entry =>
+        var tables = await _cache.GetOrCreateAsync($"gui:tables:{customerId?.ToString(CultureInfo.InvariantCulture) ?? "all"}", async entry =>
         {
             entry.AbsoluteExpirationRelativeToNow = CacheTtl;
             await using var connection = new SqlConnection(_connectionString);
             await connection.OpenAsync();
             await using var command = new SqlCommand("dbo.sp_AxiGuiTables", connection) { CommandType = CommandType.StoredProcedure };
+            command.Parameters.AddWithValue("@CustomerId", (object?)customerId ?? DBNull.Value);
             await using var reader = await command.ExecuteReaderAsync();
             var schemaOrdinal = reader.GetOrdinal("SchemaName");
             var tableOrdinal = reader.GetOrdinal("TableName");
@@ -43,9 +44,9 @@ public class GuiTableRepository
         return tables ?? [];
     }
 
-    public async Task<IReadOnlyList<string>?> GetColumnsAsync(string schema, string table)
+    public async Task<IReadOnlyList<string>?> GetColumnsAsync(string schema, string table, int? customerId = null)
     {
-        var tables = await GetTablesAsync();
+        var tables = await GetTablesAsync(customerId);
         if (!tables.Any(t => t.Schema == schema && t.Table == table))
         {
             return null;
@@ -73,9 +74,10 @@ public class GuiTableRepository
         });
     }
 
-    public async Task<GuiTableQueryResult?> QueryAsync(string schema, string table, GuiTableQueryRequest request, CancellationToken cancellationToken = default)
+    public async Task<GuiTableQueryResult?> QueryAsync(string schema, string table, GuiTableQueryRequest request,
+        int? customerId = null, CancellationToken cancellationToken = default)
     {
-        var columns = await GetColumnsAsync(schema, table);
+        var columns = await GetColumnsAsync(schema, table, customerId);
         if (columns is null)
         {
             return null;
@@ -103,6 +105,7 @@ public class GuiTableRepository
         command.Parameters.AddWithValue("@Search", request.Search ?? "");
         command.Parameters.AddWithValue("@SortColumn", request.Sort?.Column ?? "");
         command.Parameters.AddWithValue("@Descending", request.Sort?.Descending ?? false);
+        command.Parameters.AddWithValue("@CustomerId", (object?)customerId ?? DBNull.Value);
 
         try
         {
@@ -130,13 +133,14 @@ public class GuiTableRepository
         }
     }
 
-    public async Task<IReadOnlyList<GuiColumnInfo>> GetColumnInfoAsync(string schema, string table, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<GuiColumnInfo>> GetColumnInfoAsync(string schema, string table, int? customerId, CancellationToken cancellationToken)
     {
         await using var connection = new SqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new SqlCommand("dbo.sp_AxiGuiColumns", connection) { CommandType = CommandType.StoredProcedure };
         command.Parameters.AddWithValue("@SchemaName", schema);
         command.Parameters.AddWithValue("@TableName", table);
+        command.Parameters.AddWithValue("@CustomerId", (object?)customerId ?? DBNull.Value);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         var columns = new List<GuiColumnInfo>();
         while (await reader.ReadAsync(cancellationToken))

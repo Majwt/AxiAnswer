@@ -12,8 +12,8 @@ GO
 IF DATABASE_PRINCIPAL_ID(N'AxiGuiExecutor') IS NULL
 CREATE ROLE AxiGuiExecutor;
 GO
-IF DATABASE_PRINCIPAL_ID(N'db_AxiAnswer_GUI') IS NULL
-CREATE ROLE db_AxiAnswer_GUI;
+IF DATABASE_PRINCIPAL_ID(N'AxiGuiProc') IS NULL
+CREATE USER AxiGuiProc WITHOUT LOGIN;
 GO
 CREATE TABLE #GuiSourceTables (SchemaName sysname, TableName sysname);
 
@@ -79,22 +79,60 @@ WHERE source.TableName NOT IN (N'AxiGuiTable', N'auth_session', N'auth_refresh_t
 
 DROP TABLE #GuiSourceTables;
 GO
+-- Tables a customer may see: server_config tables with a CustomerID column, and tables with a server-name
+-- column that can be mapped to Svr.ServerList.CustomerID. Everything else is admin-only.
+CREATE OR ALTER FUNCTION dbo.fn_AxiGuiCustomerTables()
+RETURNS TABLE
+AS RETURN
+    SELECT t.SchemaName, t.TableName,
+        ScopeKind = CONVERT(varchar(10), CASE WHEN t.Kind = 'server_config' THEN 'customer' ELSE 'server' END)
+    FROM dbo.AxiGuiTable t
+    WHERE (t.Kind = 'server_config'
+            AND COL_LENGTH(QUOTENAME(t.SchemaName) + N'.' + QUOTENAME(t.TableName), N'CustomerID') IS NOT NULL)
+        OR (t.Kind <> 'server_config' AND t.ServerColumn IS NOT NULL
+            AND COL_LENGTH(N'Svr.ServerList', N'CustomerID') IS NOT NULL
+            AND COL_LENGTH(N'Svr.ServerList', N'ServerName') IS NOT NULL);
+GO
+-- The procedures run as AxiGuiProc, a loginless user. It gets SELECT on registered tables (never the
+-- ApiKey/Password/Token/Secret columns) and INSERT/UPDATE/DELETE on server_config tables only.
+-- Re-run this block after changing dbo.AxiGuiTable.
+DECLARE @Grants nvarchar(max) = N'';
+SELECT @Grants += N'GRANT SELECT ON ' + QUOTENAME(t.SchemaName) + N'.' + QUOTENAME(t.TableName) + N' TO AxiGuiProc;'
+    + CASE WHEN t.Kind = 'server_config' THEN N'GRANT INSERT, UPDATE, DELETE ON '
+        + QUOTENAME(t.SchemaName) + N'.' + QUOTENAME(t.TableName) + N' TO AxiGuiProc;' ELSE N'' END
+FROM dbo.AxiGuiTable t
+WHERE OBJECT_ID(QUOTENAME(t.SchemaName) + N'.' + QUOTENAME(t.TableName), N'U') IS NOT NULL;
+SELECT @Grants += N'DENY SELECT, UPDATE ON ' + QUOTENAME(s.name) + N'.' + QUOTENAME(o.name)
+    + N' (' + QUOTENAME(c.name) + N') TO AxiGuiProc;'
+FROM dbo.AxiGuiTable t
+JOIN sys.schemas s ON s.name = t.SchemaName
+JOIN sys.objects o ON o.schema_id = s.schema_id AND o.name = t.TableName AND o.type = 'U'
+JOIN sys.columns c ON c.object_id = o.object_id AND c.name IN (N'ApiKey', N'Password', N'Token', N'Secret');
+EXEC sys.sp_executesql @Grants;
+GRANT SELECT ON dbo.AxiGuiTable TO AxiGuiProc;
+GRANT SELECT ON dbo.fn_AxiGuiCustomerTables TO AxiGuiProc;
+GO
 CREATE OR ALTER PROCEDURE dbo.sp_AxiGuiTables
-WITH EXECUTE AS OWNER
+    @CustomerId int = NULL
+WITH EXECUTE AS N'AxiGuiProc'
 AS
 BEGIN
     SET NOCOUNT ON;
-    SELECT SchemaName, TableName, Kind, ServerColumn, KeyColumn FROM dbo.AxiGuiTable
-    ORDER BY SchemaName, TableName;
+    SELECT t.SchemaName, t.TableName, t.Kind, t.ServerColumn, t.KeyColumn FROM dbo.AxiGuiTable t
+    WHERE @CustomerId IS NULL OR EXISTS (SELECT 1 FROM dbo.fn_AxiGuiCustomerTables() c
+        WHERE c.SchemaName = t.SchemaName AND c.TableName = t.TableName)
+    ORDER BY t.SchemaName, t.TableName;
 END;
 GO
 CREATE OR ALTER PROCEDURE dbo.sp_AxiGuiColumns
-    @SchemaName sysname, @TableName sysname
-WITH EXECUTE AS OWNER
+    @SchemaName sysname, @TableName sysname, @CustomerId int = NULL
+WITH EXECUTE AS N'AxiGuiProc'
 AS
 BEGIN
     SET NOCOUNT ON;
     IF NOT EXISTS (SELECT 1 FROM dbo.AxiGuiTable WHERE SchemaName = @SchemaName AND TableName = @TableName)
+        OR (@CustomerId IS NOT NULL AND NOT EXISTS (SELECT 1 FROM dbo.fn_AxiGuiCustomerTables()
+            WHERE SchemaName = @SchemaName AND TableName = @TableName))
         THROW 50000, 'Table is not registered.', 1;
     SELECT ColumnName = c.name, DataType = TYPE_NAME(c.system_type_id),
         IsNullable = c.is_nullable, IsReadOnly = CONVERT(bit, CASE WHEN c.is_identity = 1 OR c.is_computed = 1
@@ -110,8 +148,8 @@ CREATE OR ALTER PROCEDURE dbo.sp_AxiGuiQuery
     @SchemaName sysname, @TableName sysname,
     @Page int = 1, @PageSize int = 100, @Filters nvarchar(max) = N'[]',
     @Match varchar(3) = 'all', @Search nvarchar(500) = N'',
-    @SortColumn sysname = N'', @Descending bit = 0
-WITH EXECUTE AS OWNER
+    @SortColumn sysname = N'', @Descending bit = 0, @CustomerId int = NULL
+WITH EXECUTE AS N'AxiGuiProc'
 AS
 BEGIN
     SET NOCOUNT ON;
@@ -119,8 +157,16 @@ BEGIN
         OR ISJSON(@Filters) <> 1 OR LEFT(LTRIM(@Filters), 1) <> '['
         THROW 50000, 'Invalid query options.', 1;
     DECLARE @Key sysname, @Object nvarchar(520) = QUOTENAME(@SchemaName) + '.' + QUOTENAME(@TableName);
-    SELECT @Key = KeyColumn FROM dbo.AxiGuiTable WHERE SchemaName = @SchemaName AND TableName = @TableName;
+    DECLARE @ServerColumn sysname, @ScopeKind varchar(10), @Scope nvarchar(max) = N'';
+    SELECT @Key = KeyColumn, @ServerColumn = ServerColumn FROM dbo.AxiGuiTable WHERE SchemaName = @SchemaName AND TableName = @TableName;
     IF @Key IS NULL THROW 50000, 'Table is not registered.', 1;
+    IF @CustomerId IS NOT NULL
+    BEGIN
+        SELECT @ScopeKind = ScopeKind FROM dbo.fn_AxiGuiCustomerTables() WHERE SchemaName = @SchemaName AND TableName = @TableName;
+        IF @ScopeKind IS NULL THROW 50000, 'Table is not registered.', 1;
+        SET @Scope = CASE @ScopeKind WHEN 'customer' THEN N'[CustomerID] = @CustomerId'
+            ELSE QUOTENAME(@ServerColumn) + N' IN (SELECT scope_server.[ServerName] FROM [Svr].[ServerList] scope_server WHERE scope_server.[CustomerID] = @CustomerId)' END;
+    END;
     IF NOT EXISTS (SELECT 1 FROM sys.indexes i JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
         JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
         WHERE i.object_id = OBJECT_ID(@Object) AND i.is_unique = 1 AND i.has_filter = 0
@@ -146,7 +192,7 @@ BEGIN
         THROW 50000, 'Invalid filter.', 1;
     DECLARE @Where nvarchar(max) = N'', @Id int, @Column sysname, @Operator varchar(30), @Clause nvarchar(max),
         @Value nvarchar(max), @Ref nvarchar(max), @Second nvarchar(max), @Type nvarchar(100), @Quoted nvarchar(258), @Operand nvarchar(max);
-    DECLARE filter_cursor CURSOR LOCAL FAST_FORWARD FOR SELECT f.Id, f.ColumnName, f.Operator, f.Value,
+    DECLARE filter_cursor CURSOR LOCAL FAST_FORWARD FOR SELECT f.Id, c.ColumnName, f.Operator, f.Value,
         CASE WHEN c.DataType IN ('decimal','numeric') THEN N'decimal(' + CONVERT(nvarchar(3), metadata.precision) + N',' + CONVERT(nvarchar(3), metadata.scale) + N')'
             ELSE c.DataType END
         FROM #Filters f JOIN #Columns c ON c.ColumnName = f.ColumnName
@@ -196,13 +242,15 @@ BEGIN
         FROM #Columns;
     SET @Pattern = N'%' + REPLACE(REPLACE(REPLACE(REPLACE(@Search, N'\', N'\\'), N'%', N'\%'), N'_', N'\_'), N'[', N'\[') + N'%';
     IF @Search <> N'' SET @Where = @Where + CASE WHEN @Where = N'' THEN N'' ELSE N' AND ' END + N'(' + @SearchWhere + N')';
+    IF @Scope <> N'' SET @Where = @Where + CASE WHEN @Where = N'' THEN N'' ELSE N' AND ' END + N'(' + @Scope + N')';
     IF @Where <> N'' SET @Where = N' WHERE ' + @Where;
     DECLARE @Sql nvarchar(max) = N'SELECT COUNT_BIG(*) FROM ' + @Object + @Where + N'; SELECT ' + @Projection + N' FROM ' + @Object + @Where
         + N' ORDER BY ' + QUOTENAME(@SortColumn) + CASE WHEN @Descending = 1 THEN N' DESC' ELSE N' ASC' END
         + CASE WHEN @SortColumn <> @Key THEN N', ' + QUOTENAME(@Key) + N' ASC' ELSE N'' END
         + N' OFFSET @Offset ROWS FETCH NEXT @PageSize ROWS ONLY;',
         @Offset bigint = (CONVERT(bigint, @Page) - 1) * @PageSize;
-    EXEC sys.sp_executesql @Sql, N'@Pattern nvarchar(2100), @Offset bigint, @PageSize int', @Pattern, @Offset, @PageSize;
+    EXEC sys.sp_executesql @Sql, N'@Pattern nvarchar(2100), @Offset bigint, @PageSize int, @CustomerId int',
+        @Pattern, @Offset, @PageSize, @CustomerId;
 END;
 GO
 GRANT EXECUTE ON dbo.sp_AxiGuiTables TO AxiGuiExecutor;
@@ -212,7 +260,7 @@ GO
 CREATE OR ALTER PROCEDURE dbo.sp_AxiGuiWrite
     @SchemaName sysname, @TableName sysname, @Action varchar(10),
     @Key nvarchar(500) = NULL, @Values nvarchar(max) = N'{}', @Original nvarchar(max) = N'{}'
-WITH EXECUTE AS OWNER
+WITH EXECUTE AS N'AxiGuiProc'
 AS
 BEGIN
     SET NOCOUNT ON;
@@ -278,9 +326,8 @@ BEGIN
 END;
 GO
 GRANT EXECUTE ON dbo.sp_AxiGuiWrite TO AxiGuiExecutor;
-GO
-GRANT EXECUTE ON dbo.sp_AxiGuiTables TO db_AxiAnswer_GUI;
-GRANT EXECUTE ON dbo.sp_AxiGuiColumns TO db_AxiAnswer_GUI;
-GRANT EXECUTE ON dbo.sp_AxiGuiQuery TO db_AxiAnswer_GUI;
-GRANT EXECUTE ON dbo.sp_AxiGuiWrite TO db_AxiAnswer_GUI;
+-- The procedures call each other under AxiGuiProc.
+GRANT EXECUTE ON dbo.sp_AxiGuiColumns TO AxiGuiProc;
+-- The API login gets EXECUTE on these procedures only and no table access of its own.
+DENY SELECT, INSERT, UPDATE, DELETE, ALTER, REFERENCES, VIEW DEFINITION TO AxiGuiExecutor;
 GO
